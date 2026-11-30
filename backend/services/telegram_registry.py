@@ -368,6 +368,7 @@ class CustomerNodeMatrixRow:
     binding_id: int | None
     desired_enabled: bool | None
     management_state: str | None
+    add_blocked_reason: str | None = None
 
 
 @dataclass(frozen=True)

@@ -522,7 +522,8 @@ class TelegramRegistrationService:
                 "available_to_add": "+",
                 "problem": "!",
             }.get(item.state, "?")
-            lines.append(f"{state_label} {label}")
+            display_label = "⚠" if item.state == "available_to_add" and item.add_blocked_reason else state_label
+            lines.append(f"{display_label} {label}")
             action = {"active": "suspend", "suspended": "resume", "available_to_add": "add"}.get(item.state)
             if action:
                 buttons.append([{

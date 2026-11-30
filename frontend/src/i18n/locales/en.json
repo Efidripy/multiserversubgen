@@ -157,6 +157,7 @@
     "resumeNode": "Enable",
     "notifyNodeAdd": "Notify the client in Telegram",
     "addNodeConfirm": "Add the user to node “{{node}}”?",
+    "nodeAddBlocked": "Not added: node was unavailable",
     "nodeQueued": "Queued",
     "nodeReady": "Ready",
     "nodeNotReady": "Not ready",

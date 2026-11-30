@@ -105,6 +105,7 @@ export type CustomerNode = {
   binding_id: number | null;
   desired_enabled: boolean | null;
   management_state: string | null;
+  add_blocked_reason?: string | null;
 };
 
 export type CustomerTraffic = {

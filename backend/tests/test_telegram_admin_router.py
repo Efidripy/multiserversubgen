@@ -540,7 +540,14 @@ def test_customer_read_endpoints_are_admin_only_and_hide_unrelated_nodes(tmp_pat
         "binding_id": None,
         "desired_enabled": None,
         "management_state": None,
+        "add_blocked_reason": None,
     }]
+
+    with connect(db_path) as conn:
+        conn.execute("INSERT INTO telegram_identities (telegram_user_id, chat_id) VALUES (777, 777)")
+        job = conn.execute("INSERT INTO telegram_existing_discovery_jobs (customer_id, telegram_user_id, application_attempt, idempotency_key, target_snapshot_digest, created_by) VALUES (?, 777, 1, 'matrix-job', 'digest', 'admin')", (customer_id,))
+        conn.execute("INSERT INTO telegram_existing_discovery_targets (job_id, node_id, status, error_code) VALUES (?, 1, 'blocked_after_retry_limit', 'node_unavailable')", (job.lastrowid,))
+    assert client.get(f"/api/v1/telegram/customers/{customer_id}/nodes").json()["items"][0]["add_blocked_reason"] == "node_unavailable"
 
     viewer = _build_client(tmp_path, username="viewer", role="viewer")
     assert viewer.get("/api/v1/telegram/customers").status_code == 403

@@ -2108,3 +2108,30 @@ def test_global_resume_includes_binding_disabled_by_hand_after_a_panel_toggle(tm
         conn.execute("UPDATE customers SET status = 'suspended' WHERE id = ?", (customer_id,))
     preview = registry.preview_customer_operation(customer_id=customer_id, operation_type="resume")
     assert len(preview.targets) == 1 and preview.targets[0].action == "restore_previous_enabled"
+
+
+def test_customer_node_matrix_uses_latest_discovery_target_per_node(tmp_path):
+    db_path = str(tmp_path / "matrix-discovery.db")
+    init_db(db_path)
+    registry = TelegramRegistry(db_path)
+    customer_id = registry.create_customer(email_display="matrix", origin="manual", email_source="admin", public_code="matrix")
+    for node_id in range(1, 6):
+        _insert_node(db_path, node_id, f"edge-{node_id}")
+    with connect(db_path) as conn:
+        conn.execute("INSERT INTO telegram_identities (telegram_user_id, chat_id) VALUES (777, 777)")
+        conn.executemany("INSERT INTO telegram_node_policies (node_id, provisioning_enabled) VALUES (?, 1)", [(i,) for i in range(1, 6)])
+        conn.execute("INSERT INTO customer_node_bindings (customer_id, node_id, remote_email, source, desired_enabled, management_state) VALUES (?, 4, 'matrix', 'admin_confirmed', 1, 'confirmed')", (customer_id,))
+        for attempt in (1, 2):
+            conn.execute("INSERT INTO telegram_existing_discovery_jobs (customer_id, telegram_user_id, application_attempt, idempotency_key, target_snapshot_digest, created_by) VALUES (?, 777, ?, ?, 'digest', 'admin')", (customer_id, attempt, f"job-{attempt}"))
+        conn.executemany("INSERT INTO telegram_existing_discovery_targets (job_id, node_id, status, error_code) VALUES (?, ?, ?, ?)", [
+            (1, 1, 'blocked_after_retry_limit', 'remote_read_unavailable'),
+            (1, 2, 'blocked_after_retry_limit', 'node_unavailable'),
+            (1, 3, 'confirmed_absent', None),
+            (1, 4, 'blocked_after_retry_limit', 'node_unavailable'),
+            (1, 5, 'blocked_after_retry_limit', None),
+            (2, 2, 'confirmed_absent', None),
+        ])
+    rows = {row.node_id: row for row in registry.customer_node_matrix(customer_id)}
+    assert {node_id: row.add_blocked_reason for node_id, row in rows.items()} == {
+        1: 'remote_read_unavailable', 2: None, 3: None, 4: None, 5: 'node_unreachable',
+    }
