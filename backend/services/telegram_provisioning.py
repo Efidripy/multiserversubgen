@@ -318,8 +318,8 @@ class TelegramExistingDiscoveryWorker:
                 job = conn.execute(
                     """INSERT INTO telegram_provisioning_jobs
                          (customer_id, trigger, idempotency_key, policy_snapshot_digest, created_by,
-                          source_existing_discovery_target_id)
-                       VALUES (?, 'node_backfill', ?, ?, 'existing_discovery', ?)""",
+                          source_existing_discovery_target_id, notify_user)
+                       VALUES (?, 'node_backfill', ?, ?, 'existing_discovery', ?, 0)""",
                     (claimed.customer_id, f"existing-discovery:{claimed.job_id}:{claimed.target_id}",
                      hashlib.sha256(snapshot.encode('utf-8')).hexdigest(), claimed.target_id),
                 )
@@ -381,7 +381,13 @@ class TelegramExistingDiscoveryWorker:
                 WHERE t.job_id = ? AND p.status IN ('queued', 'running', 'partial') LIMIT 1""",
             (job_id,),
         ).fetchone() is not None
-        terminal_failure = counts.get("blocked_after_retry_limit", 0) + counts.get("conflict", 0)
+        terminal_failure = counts.get("conflict", 0) or conn.execute(
+            """SELECT 1 FROM telegram_existing_discovery_targets AS t
+               LEFT JOIN telegram_provisioning_jobs AS p ON p.id = t.provisioning_job_id
+               WHERE t.job_id = ? AND t.status = 'confirmed_absent'
+                 AND (p.status IS NULL OR p.status NOT IN ('queued', 'running', 'partial', 'succeeded')) LIMIT 1""",
+            (job_id,),
+        ).fetchone() is not None
         if active or provisioning_active:
             next_due = conn.execute(
                 "SELECT MIN(next_attempt_at) FROM telegram_existing_discovery_targets "
@@ -397,8 +403,13 @@ class TelegramExistingDiscoveryWorker:
             "SELECT customer_id, telegram_user_id, application_attempt FROM telegram_existing_discovery_jobs WHERE id = ?", (job_id,)
         ).fetchone()
         assert job is not None
-        matched = counts.get("confirmed_match", 0)
-        succeeded = not terminal_failure and matched > 0
+        ready = counts.get("confirmed_match", 0) or conn.execute(
+            """SELECT 1 FROM telegram_existing_discovery_targets AS t
+               JOIN telegram_provisioning_jobs AS p ON p.id = t.provisioning_job_id
+               WHERE t.job_id = ? AND t.status = 'confirmed_absent' AND p.status = 'succeeded' LIMIT 1""",
+            (job_id,),
+        ).fetchone() is not None
+        succeeded = not terminal_failure and bool(ready)
         status = "succeeded" if succeeded else "failed"
         conn.execute(
             "UPDATE telegram_existing_discovery_jobs SET status = ?, lease_owner = NULL, lease_until = NULL, next_attempt_at = NULL, "
@@ -979,7 +990,7 @@ class TelegramProvisioningWorker:
         for target_status, provisioning_status in target_rows:
             if str(target_status) in {"pending", "reconciling", "deferred"}:
                 active = True
-            elif str(target_status) in {"blocked_after_retry_limit", "conflict"}:
+            elif str(target_status) == "conflict":
                 terminal_failure = True
             elif str(target_status) == "confirmed_absent":
                 if provisioning_status in {"queued", "running", "partial"}:
@@ -1049,6 +1060,13 @@ class TelegramProvisioningWorker:
                 (status, job_id),
             )
             mark_completed_initial_snapshot(conn, job_id)
+            if status == "failed":
+                source = conn.execute(
+                    "SELECT source_existing_discovery_target_id, customer_id FROM telegram_provisioning_jobs WHERE id = ?",
+                    (job_id,),
+                ).fetchone()
+                if source is not None and source[0] is not None:
+                    self._finalize_source_existing_discovery(conn, int(source[0]), int(source[1]))
             if status == "succeeded":
                 job = conn.execute(
                     "SELECT trigger, customer_id, source_existing_discovery_target_id, notify_user "
