@@ -442,12 +442,12 @@ def test_deferred_existing_discovery_retries_only_offline_target_then_blocks_aft
         now += timedelta(hours=1)
         assert worker.run_once().outcome == "deferred"
     status = registry.get_existing_discovery_job(queued.discovery_job_id)
-    assert status.status == "failed"
+    assert status.status == "succeeded"
     assert [(target.node_id, target.status, target.attempt_count) for target in status.targets] == [
         (1, "confirmed_match", 1), (2, "blocked_after_retry_limit", 5),
     ]
     with connect(db_path) as conn:
-        assert conn.execute("SELECT remote_snapshot_ready FROM telegram_identities WHERE telegram_user_id = 91").fetchone()[0] == 0
+        assert conn.execute("SELECT remote_snapshot_ready FROM telegram_identities WHERE telegram_user_id = 91").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM customer_node_bindings WHERE node_id = 1").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM customer_node_bindings WHERE node_id = 2").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM telegram_provisioning_jobs").fetchone()[0] == 0
@@ -507,16 +507,104 @@ def test_deferred_existing_discovery_enables_access_only_after_complete_snapshot
     with connect(db_path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM customer_node_bindings WHERE node_id = 2").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM telegram_provisioning_jobs").fetchone()[0] == 1
-        assert conn.execute("SELECT COUNT(*) FROM telegram_outbox WHERE event_type = 'user_existing_access_approved'").fetchone()[0] >= 1
+        assert conn.execute("SELECT COUNT(*) FROM telegram_outbox WHERE event_type = 'user_existing_access_approved'").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM telegram_outbox WHERE event_type = 'user_node_added'").fetchone()[0] == 0
 
 
-def test_existing_absent_target_stops_durable_provisioning_after_five_failures(tmp_path):
+
+@pytest.mark.parametrize("provision_first", [True, False])
+@pytest.mark.parametrize("last_target", ["offline", "conflict"])
+def test_existing_discovery_partial_completion_and_conflict(tmp_path, provision_first, last_target):
+    db_path = str(tmp_path / "admin.db")
+    init_db(db_path)
+    nodes = [{"id": i, "name": f"edge-{i}", "enabled": 1, "read_only": 0} for i in range(1, 5)]
+    with connect(db_path) as conn:
+        conn.executemany("INSERT INTO nodes (id, name, enabled, read_only) VALUES (?, ?, 1, 0)",
+                         [(n["id"], n["name"]) for n in nodes])
+        conn.executemany("INSERT INTO telegram_node_policies (node_id, provisioning_enabled) VALUES (?, 1)",
+                         [(n["id"],) for n in nodes])
+    registry = TelegramRegistry(db_path)
+    registry.get_or_create_identity(telegram_user_id=94, chat_id=94, username="legacy-user", first_name=None, last_name=None)
+    pending = registry.create_pending_application(94)
+    queued = registry.queue_deferred_existing_discovery(
+        telegram_user_id=94, email_display="legacy-user", expected_identity_version=pending.identity.row_version,
+        idempotency_key="defer-legacy-94", approved_by="admin",
+    )
+
+    class Manager:
+        def get_node_clients_strict(self, node):
+            if node["id"] == 4:
+                if last_target == "offline":
+                    raise RuntimeError("offline")
+                return [{"id": "one", "subId": "one", "email": "legacy-user", "inbound_id": 1, "enable": True},
+                        {"id": "two", "subId": "two", "email": "legacy-user", "inbound_id": 1, "enable": True}]
+            if node["id"] == 3:
+                return []
+            return [{"id": f"id-{node['id']}", "subId": f"sub-{node['id']}",
+                     "email": "legacy-user", "inbound_id": 1, "enable": True}]
+
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    discovery = _deferred_discovery_worker(db_path, Manager(), nodes, now=lambda: now)
+    assert [discovery.run_once().outcome for _ in range(3)] == ["confirmed_match", "confirmed_match", "provisioning_queued"]
+    provision = _worker(db_path, FakeProvisioningPort(), now=lambda: now, node=nodes[2])
+    if provision_first:
+        assert provision.run_once().outcome == "succeeded"
+    discovery.run_once()
+    if last_target == "offline":
+        for _ in range(4):
+            now += timedelta(hours=1)
+            discovery.run_once()
+    if not provision_first:
+        assert provision.run_once().outcome == "succeeded"
+    expected = "succeeded" if last_target == "offline" else "failed"
+    assert registry.get_existing_discovery_job(queued.discovery_job_id).status == expected
+    with connect(db_path) as conn:
+        assert conn.execute("SELECT remote_snapshot_ready FROM telegram_identities WHERE telegram_user_id = 94").fetchone()[0] == (expected == "succeeded")
+        assert conn.execute("SELECT COUNT(*) FROM telegram_outbox WHERE event_type = 'user_existing_access_approved'").fetchone()[0] == (expected == "succeeded")
+        assert conn.execute("SELECT COUNT(*) FROM telegram_outbox WHERE event_type = 'user_node_added'").fetchone()[0] == 0
+
+
+def test_existing_discovery_all_offline_fails(tmp_path):
+    db_path = str(tmp_path / "admin.db")
+    init_db(db_path)
+    node = {"id": 1, "name": "offline", "enabled": 1, "read_only": 0}
+    with connect(db_path) as conn:
+        conn.execute("INSERT INTO nodes (id, name, enabled, read_only) VALUES (1, 'offline', 1, 0)")
+        conn.execute("INSERT INTO telegram_node_policies (node_id, provisioning_enabled) VALUES (1, 1)")
+    registry = TelegramRegistry(db_path)
+    registry.get_or_create_identity(telegram_user_id=95, chat_id=95, username="legacy-user", first_name=None, last_name=None)
+    pending = registry.create_pending_application(95)
+    queued = registry.queue_deferred_existing_discovery(
+        telegram_user_id=95, email_display="legacy-user", expected_identity_version=pending.identity.row_version,
+        idempotency_key="defer-legacy-95", approved_by="admin",
+    )
+
+    class Manager:
+        def get_node_clients_strict(self, node):
+            raise RuntimeError("offline")
+
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    discovery = _deferred_discovery_worker(db_path, Manager(), [node], now=lambda: now)
+    for _ in range(5):
+        discovery.run_once()
+        now += timedelta(hours=1)
+    assert registry.get_existing_discovery_job(queued.discovery_job_id).status == "failed"
+    with connect(db_path) as conn:
+        assert conn.execute("SELECT remote_snapshot_ready FROM telegram_identities WHERE telegram_user_id = 95").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM telegram_outbox WHERE event_type = 'user_existing_access_approved'").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("with_match", [False, True])
+def test_existing_absent_target_stops_durable_provisioning_after_five_failures(tmp_path, with_match):
     db_path = str(tmp_path / "admin.db")
     init_db(db_path)
     node = {"id": 1, "name": "edge-a", "enabled": 1, "read_only": 0}
     with connect(db_path) as conn:
         conn.execute("INSERT INTO nodes (id, name, enabled, read_only) VALUES (1, 'edge-a', 1, 0)")
         conn.execute("INSERT INTO telegram_node_policies (node_id, provisioning_enabled) VALUES (1, 1)")
+        if with_match:
+            conn.execute("INSERT INTO nodes (id, name, enabled, read_only) VALUES (2, 'edge-b', 1, 0)")
+            conn.execute("INSERT INTO telegram_node_policies (node_id, provisioning_enabled) VALUES (2, 1)")
     registry = TelegramRegistry(db_path)
     registry.get_or_create_identity(telegram_user_id=93, chat_id=93, username="legacy-user", first_name=None, last_name=None)
     pending = registry.create_pending_application(93)
@@ -527,12 +615,17 @@ def test_existing_absent_target_stops_durable_provisioning_after_five_failures(t
 
     class EmptyManager:
         @staticmethod
-        def get_node_clients_strict(_node):
+        def get_node_clients_strict(target_node):
+            if target_node["id"] == 2:
+                return [{"id": "legacy-id", "subId": "legacy-sub", "email": "legacy-user", "inbound_id": 1, "enable": True}]
             return []
 
     now = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    discovery = _deferred_discovery_worker(db_path, EmptyManager(), [node], now=lambda: now)
+    nodes = [node] + ([{"id": 2, "name": "edge-b", "enabled": 1, "read_only": 0}] if with_match else [])
+    discovery = _deferred_discovery_worker(db_path, EmptyManager(), nodes, now=lambda: now)
     assert discovery.run_once().outcome == "provisioning_queued"
+    if with_match:
+        assert discovery.run_once().outcome == "confirmed_match"
     assert registry.get_existing_discovery_job(queued.discovery_job_id).status == "partial"
     assert registry.get_customer_access(93).initial_provisioning_ready is False
     port = FakeProvisioningPort(add_error=ProvisioningRemoteError("offline"))
@@ -543,10 +636,13 @@ def test_existing_absent_target_stops_durable_provisioning_after_five_failures(t
     status = registry.get_existing_discovery_job(queued.discovery_job_id)
     assert status.targets[0].status == "blocked_after_retry_limit"
     assert status.targets[0].attempt_count == 5
-    assert registry.get_customer_access(93).initial_provisioning_ready is False
+    assert status.status == ("succeeded" if with_match else "failed")
+    assert registry.get_customer_access(93).initial_provisioning_ready is with_match
     with connect(db_path) as conn:
         assert conn.execute("SELECT status FROM telegram_provisioning_attempts").fetchone()[0] == "failed"
-        assert conn.execute("SELECT COUNT(*) FROM customer_node_bindings").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM customer_node_bindings").fetchone()[0] == int(with_match)
+        assert conn.execute("SELECT COUNT(*) FROM telegram_outbox WHERE event_type = 'user_existing_access_approved'").fetchone()[0] == int(with_match)
+        assert conn.execute("SELECT COUNT(*) FROM telegram_outbox WHERE event_type = 'user_node_added'").fetchone()[0] == 0
 
 
 def test_worker_reads_then_creates_then_confirms_exact_binding_with_fixed_contract(tmp_path):
