@@ -157,6 +157,7 @@
     "resumeNode": "Включить",
     "notifyNodeAdd": "Сообщить клиенту в Telegram",
     "addNodeConfirm": "Добавить пользователя на узел «{{node}}»?",
+    "nodeAddBlocked": "Не добавлена: нода была недоступна",
     "nodeQueued": "В очереди",
     "nodeReady": "Готов",
     "nodeNotReady": "Не готов",

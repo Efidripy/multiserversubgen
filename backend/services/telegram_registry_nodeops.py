@@ -526,6 +526,26 @@ def customer_node_matrix(self, customer_id: int, *, positive_int, error_type, cl
             """
         ).fetchall()
         eligible_node_ids = {int(row[0]) for row in available_rows}
+        latest_targets = conn.execute(
+            """
+            SELECT t.node_id, t.status, t.error_code
+            FROM telegram_existing_discovery_targets AS t
+            JOIN telegram_existing_discovery_jobs AS j ON j.id = t.job_id
+            WHERE j.customer_id = ? AND t.id IN (
+                SELECT MAX(t2.id)
+                FROM telegram_existing_discovery_targets AS t2
+                JOIN telegram_existing_discovery_jobs AS j2 ON j2.id = t2.job_id
+                WHERE j2.customer_id = ?
+                GROUP BY t2.node_id
+            )
+            """,
+            (normalized_customer_id, normalized_customer_id),
+        ).fetchall()
+        blocked_reasons = {
+            int(node_id): error_code or "node_unreachable"
+            for node_id, status, error_code in latest_targets
+            if status == "blocked_after_retry_limit"
+        }
 
     result: list[Any] = []
     for binding_id, node_id, name, enabled, read_only, desired_enabled, management_state in bound_rows:
@@ -568,6 +588,7 @@ def customer_node_matrix(self, customer_id: int, *, positive_int, error_type, cl
                     binding_id=None,
                     desired_enabled=None,
                     management_state=None,
+                    add_blocked_reason=blocked_reasons.get(int(node_id)),
                 )
             )
     return result

@@ -3589,3 +3589,19 @@ def test_admin_node_add_notification_choices(tmp_path, bulk, notify):
     service.handle_update(_admin_callback(802, selected))
     with connect(db_path) as conn:
         assert conn.execute("SELECT notify_user FROM telegram_provisioning_jobs").fetchone()[0] == int(notify)
+
+
+def test_admin_customer_card_marks_node_unavailable_during_linking(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "card.db")
+    init_db(db_path)
+    registry = TelegramRegistry(db_path)
+    customer_id = registry.create_customer(email_display="card", origin="manual", email_source="admin", public_code="card")
+    monkeypatch.setattr(registry, "customer_node_matrix", lambda _: [
+        SimpleNamespace(node_id=1, node_name="blocked", state="available_to_add", add_blocked_reason="node_unreachable"),
+        SimpleNamespace(node_id=2, node_name="available", state="available_to_add", add_blocked_reason=None),
+    ])
+    service = TelegramRegistrationService(registry, introduction_max_chars=700, primary_admin_id=100000001)
+    card = service._admin_customer_message(100000001, customer_id, 0)
+    assert "⚠ blocked" in card.text
+    assert "+ available" in card.text
+    assert any(button["text"] == "+ blocked" for row in card.reply_markup["inline_keyboard"] for button in row)

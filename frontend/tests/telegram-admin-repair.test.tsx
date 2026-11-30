@@ -31,6 +31,18 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
 describe('TelegramAdmin repair and attention', () => {
+  it('marks only available nodes with a blocked reason', async () => {
+    api.getCustomerNodes.mockResolvedValue([
+      { node_id: 1, node_name: 'Blocked', state: 'available_to_add', add_blocked_reason: 'node_unreachable' },
+      { node_id: 2, node_name: 'Available', state: 'available_to_add', add_blocked_reason: null },
+      { node_id: 3, node_name: 'Active', state: 'active', add_blocked_reason: 'node_unreachable' },
+    ]);
+    render(<TelegramAdmin />);
+    fireEvent.click((await screen.findAllByText('customer@example.test'))[0]);
+    expect(await screen.findAllByText(ru.telegram.nodeAddBlocked)).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: ru.telegram.addNode })).toHaveLength(2);
+  });
+
   it('defaults node notifications on and sends the selected value', async () => {
     api.getCustomerNodes.mockResolvedValue([{ node_id: 1, node_name: 'Edge', state: 'available_to_add' }]);
     api.addCustomerNode.mockResolvedValue(undefined);
